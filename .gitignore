@@ -1,0 +1,6 @@
+build/
+prog/
+csr.csv
+*.sublime-workspace
+*.sublime-project
+*.pdf
