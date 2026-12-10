@@ -23,7 +23,8 @@
 #define FRU_PRODUCT       "LBL208 FMC-PMOD"
 #define FRU_PART_NUMBER   "LBL208-PMOD-REV1"
 #define FRU_FILE_ID       "FRU v1"
-#define FRU_SERIAL_FMT    "%06lu"          /* serial number string, e.g. "000042" */
+#define FRU_SERIAL_DIGITS 6                /* serial number string, e.g. "000042" */
+#define FRU_SERIAL_FMT    "%06lu"          /* printf format matching FRU_SERIAL_DIGITS */
 #define FRU_MFG_MINUTES   16273440UL       /* minutes since 1996-01-01 00:00 = 2026-12-10 00:00 */
 
 /* ---- DC load figures (10 mV units, mA) ---- */
@@ -102,7 +103,24 @@ static int put_vita_main(uint8_t *p, int last)
     return 5 + 12;
 }
 
+/* Decimal, zero padded to at least FRU_SERIAL_DIGITS (no snprintf: not in the firmware libc) */
+static void fmt_serial(char *out, unsigned long v)
+{
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n < FRU_SERIAL_DIGITS)
+        tmp[n++] = '0';
+    while (n)
+        *out++ = tmp[--n];
+    *out = 0;
+}
+
 /* Builds the FRU image for one board. Returns its length in bytes (unused bytes set to 0xFF). */
+int fru_build(uint8_t img[FRU_EEPROM_SIZE], unsigned long serial);
 int fru_build(uint8_t img[FRU_EEPROM_SIZE], unsigned long serial)
 {
     char sn[24];
@@ -110,7 +128,7 @@ int fru_build(uint8_t img[FRU_EEPROM_SIZE], unsigned long serial)
     int n, mr;
 
     memset(img, 0xFF, FRU_EEPROM_SIZE);
-    snprintf(sn, sizeof sn, FRU_SERIAL_FMT, serial);
+    fmt_serial(sn, serial);
 
     /* Board Info Area at offset 8 */
     b = img + 8;

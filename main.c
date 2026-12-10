@@ -7,11 +7,17 @@
 #include <generated/mem.h>
 #include <irq.h>
 #include <libbase/console.h>
+#include <libbase/i2c.h>
 #include <libbase/uart.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <system.h>
+
+// FRU image generator (fru_build()), without its stand-alone main()
+#define FRU_GEN_NO_MAIN
+#include "eeprom/fru_gen.c"
 
 #undef PROMPT
 #define PROMPT "\e[92;1mFMC_PMOD\e[0m> "
@@ -125,6 +131,125 @@ do_loopback_test(unsigned gpio_drive, unsigned gpio_read, unsigned test_id, unsi
 static void sweep_handler(int nb_params, char **params) { do_loopback_sweep(0, 6); }
 define_command(sweep, sweep_handler, "Run PMOD pin sweep", SYSTEM_CMDS);
 
+/*-----------------------------------------------------------------------*/
+/* FMC FRU EEPROM (M24C02, 256 B, 16 B pages)                            */
+/*-----------------------------------------------------------------------*/
+#define FRU_I2C_ADDR 0x50
+#define FRU_PAGE_SIZE 16
+
+static unsigned long serial_number = 0;
+static bool serial_valid = false;
+
+// ACK polling: wait until the EEPROM finished its internal write cycle (max 5 ms)
+static bool eeprom_wait_ready(void) {
+    for (unsigned i = 0; i < 1000; i++) {
+        if (i2c_poll(FRU_I2C_ADDR))
+            return true;
+        busy_wait_us(50);
+    }
+    return false;
+}
+
+// Builds the FRU image for `serial`, writes it to the EEPROM and verifies it.
+static bool program_fru_eeprom(unsigned long serial) {
+    static uint8_t img[FRU_EEPROM_SIZE];
+    static uint8_t rb[FRU_EEPROM_SIZE];
+
+    int len = fru_build(img, serial);
+    if (len < 0) {
+        printf("EEPROM: FRU image does not fit\n");
+        return false;
+    }
+    // Write whole pages, so unused bytes get erased to 0xFF
+    len = (len + FRU_PAGE_SIZE - 1) / FRU_PAGE_SIZE * FRU_PAGE_SIZE;
+
+    if (!i2c_poll(FRU_I2C_ADDR)) {
+        printf("EEPROM: no ACK from 0x%02x\n", FRU_I2C_ADDR);
+        return false;
+    }
+
+    for (int a = 0; a < len; a += FRU_PAGE_SIZE) {
+        if (!i2c_write(FRU_I2C_ADDR, a, &img[a], FRU_PAGE_SIZE, 1)) {
+            printf("EEPROM: write failed at 0x%02x\n", a);
+            // Narrow down which phase got NACKed
+            eeprom_wait_ready();
+            if (!i2c_write(FRU_I2C_ADDR, a, NULL, 0, 1))
+                printf("EEPROM: device / memory address NACKed\n");
+            else if (!i2c_write(FRU_I2C_ADDR, a, &img[a], 1, 1))
+                printf("EEPROM: data byte NACKed -> write protected? (M24C02 WC pin 7 must be low)\n");
+            else
+                printf("EEPROM: single byte write OK, page write failed\n");
+            return false;
+        }
+        if (!eeprom_wait_ready()) {
+            printf("EEPROM: timeout after write at 0x%02x\n", a);
+            return false;
+        }
+    }
+
+    if (!i2c_read(FRU_I2C_ADDR, 0, rb, len, true, 1)) {
+        printf("EEPROM: read-back failed\n");
+        return false;
+    }
+    for (int a = 0; a < len; a++) {
+        if (rb[a] != img[a]) {
+            printf("EEPROM: verify failed at 0x%02x: wrote %02x, read %02x\n", a, img[a], rb[a]);
+            return false;
+        }
+    }
+
+    printf("EEPROM: wrote and verified %d bytes, serial " FRU_SERIAL_FMT "\n", len, serial);
+    return true;
+}
+
+static void serial_handler(int nb_params, char **params) {
+    if (nb_params >= 1) {
+        char *end;
+        unsigned long v = strtoul(params[0], &end, 0);
+        if (*end != 0) {
+            printf("Invalid serial number\n");
+            return;
+        }
+        serial_number = v;
+        serial_valid = true;
+    }
+    if (serial_valid)
+        printf("Next serial number: " FRU_SERIAL_FMT "\n", serial_number);
+    else
+        printf("Serial number not set. Usage: serial <number>\n");
+}
+define_command(serial, serial_handler, "Show / set next FRU serial number", SYSTEM_CMDS);
+
+static void eeprom_handler(int nb_params, char **params) {
+    if (!serial_valid) {
+        printf("Set the serial number first: serial <number>\n");
+        return;
+    }
+    if (program_fru_eeprom(serial_number))
+        serial_number++;
+}
+define_command(eeprom, eeprom_handler, "Write FRU EEPROM with next serial (no test)", SYSTEM_CMDS);
+
+static void eeprom_dump_handler(int nb_params, char **params) {
+    static uint8_t buf[FRU_EEPROM_SIZE] __attribute__((aligned(4)));
+
+    if (!i2c_read(FRU_I2C_ADDR, 0, buf, sizeof(buf), true, 1)) {
+        printf("EEPROM: no ACK from 0x%02x\n", FRU_I2C_ADDR);
+        return;
+    }
+    dump_bytes((unsigned int *)buf, sizeof(buf), 0);
+    printf("\n");
+}
+define_command(eeprom_dump, eeprom_dump_handler, "Dump FRU EEPROM contents", SYSTEM_CMDS);
+
+// Returns false if the user pressed 'q' or ESC to abort
+static bool wait_key(void) {
+    printf("Press any key to continue ('q' to abort) ...");
+    char c = readchar();
+    printf("\n");
+    return c != 'q' && c != 'Q' && c != 0x1b;
+}
+
 static void test_handler(int nb_params, char **params) {
     unsigned pass_flags = 0x3f;
     leds_out_write(0);
@@ -132,20 +257,39 @@ static void test_handler(int nb_params, char **params) {
     puts("\n-----------------------------");
     puts(" FMC-PMOD test");
     puts("-----------------------------");
-    puts("Connect ribbon between PMODA on Zedboard and ...");
+
+    if (!serial_valid) {
+        printf("Set the serial number first: serial <number>\n");
+        return;
+    }
+    printf("Board serial: " FRU_SERIAL_FMT "\n", serial_number);
 
     for (unsigned i = 0; i <= 5; i++) {
-        printf("\nPMOD_FMC%d\n", i + 1);
+        printf("\nConnect ribbon between PMODA on Zedboard and PMOD_FMC%d\n", i + 1);
+        if (!wait_key()) {
+            printf("Aborted\n");
+            return;
+        }
 
         do_loopback_test(i, 6, i, &pass_flags);
         do_loopback_test(6, i, i, &pass_flags);
         leds_out_write(pass_flags);
     }
 
-    if (pass_flags == 0x3f)
-        printf("\nAll tests PASS\n");
-    else
+    if (pass_flags != 0x3f) {
         printf("\n!!! FAIL !!! pass_flags: %02x\n", pass_flags);
+        printf("EEPROM not written, serial stays at " FRU_SERIAL_FMT "\n", serial_number);
+        return;
+    }
+
+    printf("\nAll loopback tests PASS\n");
+    if (!program_fru_eeprom(serial_number)) {
+        printf("\n!!! FAIL !!! EEPROM programming\n");
+        return;
+    }
+    printf("\nBoard " FRU_SERIAL_FMT " PASS\n", serial_number);
+    serial_number++;
+    printf("Next serial number: " FRU_SERIAL_FMT "\n", serial_number);
 }
 define_command(test, test_handler, "Run PMOD loopback test", SYSTEM_CMDS);
 
